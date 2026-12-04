@@ -8,7 +8,7 @@ The rule everything else is built on:
 
 > A timeout is evidence of silence, not evidence of absence.
 
-> **Status:** early development. The durable event log, transaction model, lease manager, idempotency table, and failure detector are implemented and tested. The coordinator driver, participant server, and replicated log are the next milestones.
+> **Status:** early development. The durable event log, transaction model, lease manager, idempotency table, failure detector, and the participant HTTP boundary are implemented and tested. The saga driver and replicated log are the next milestones.
 
 ---
 
@@ -105,6 +105,27 @@ PENDING ─▶ IN_FLIGHT ─▶ DONE ─▶ COMPENSATING ─▶ COMPENSATED
 
 The participant's idempotency table commits a record to its own WAL *before* applying the effect, then applies it. A crash between those two steps replays the record at startup. A retry for a key that already has a record returns the stored answer without touching state. A key that was fenced off before it ever ran gets a tombstone, so a late retry cannot sneak the action in afterward.
 
+### Participant protocol
+
+Participants speak JSON over HTTP. The contract is deliberately small.
+
+| Endpoint | Purpose |
+|---|---|
+| `POST /v1/action` | Run an action at most once per key |
+| `POST /v1/compensate` | Undo an action at most once per compensation key |
+| `GET /v1/records?key=…` | Report what happened to a key |
+
+Every mutating request carries the action key, the fencing token, and the lock keys it touches. The handler checks the fence **first** — a stale holder is rejected with `409` before it can reach the idempotency table — then executes against the table.
+
+The client maps every outcome to one of three cases:
+
+| Result | Meaning |
+|---|---|
+| `200` with `OK:true` | Applied (or replayed from the stored answer) |
+| `200` with `OK:false` / `4xx` | Definitively did not run; safe to compensate |
+| `409` | Fenced off; definitely did not run, but the caller lost the lease and must stop driving |
+| `5xx`, timeout, transport error | **Unknown** — may have applied; treat as `UNCERTAIN` |
+
 ### Why leases alone are not enough
 
 Suppose a coordinator holds a lease, stalls (GC pause, VM freeze), and wakes after the lease expired. A new holder has already taken over. Without fencing, the stale holder's write is accepted. With fencing, the participant remembers the highest token it has seen and rejects anything lower — the stale write cannot land.
@@ -119,7 +140,7 @@ Suppose a coordinator holds a lease, stalls (GC pause, VM freeze), and wakes aft
 | `internal/lock` | Leased locks, monotonic fencing tokens, participant-side `Fence` | Implemented |
 | `internal/detector` | Silence-based failure detector plus active prober | Implemented |
 | `internal/idempotency` | Participant-side dedup, stored answers, compensation records, tombstones | Implemented |
-| `internal/participant` | HTTP client and server that wrap `Fence` and `idempotency.Table` | Planned |
+| `internal/participant` | HTTP client and server that wrap `Fence` and `idempotency.Table` | Implemented |
 | `internal/saga` | Forward execution, compensation, and crash recovery drivers | Planned |
 | `internal/raft` | Replicated decision log: elections, replication, transport | Planned |
 | `cmd/coordinator` | Coordinator node binary | Planned |
@@ -197,11 +218,10 @@ go test -race ./...
 
 ## Roadmap
 
-1. Participant HTTP server/client wrapping fencing and idempotency.
-2. `saga.Coordinator`: forward execution, compensation, recovery of uncertain steps.
-3. Coordinator and participant binaries, with an end-to-end demo.
-4. Raft-replicated decision log so coordinator replicas agree on the same history.
-5. Chaos/E2E suite and benchmarks.
+1. `saga.Coordinator`: forward execution, compensation, recovery of uncertain steps.
+2. Coordinator and participant binaries, with an end-to-end demo.
+3. Raft-replicated decision log so coordinator replicas agree on the same history.
+4. Chaos/E2E suite and benchmarks.
 
 ## References
 
