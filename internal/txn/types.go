@@ -30,12 +30,12 @@ type StepState string
 const (
 	StepPending      StepState = "PENDING"
 	StepInFlight     StepState = "IN_FLIGHT"    // request sent, no answer yet
-	StepDone         StepState = "DONE"         // perticipant confirmed success
+	StepDone         StepState = "DONE"         // participant confirmed success
 	StepFailed       StepState = "FAILED"       // participant confirmed it did NOT succeed
 	StepUncertain    StepState = "UNCERTAIN"    // timeout: it may or may not have succeeded
 	StepCompensating StepState = "COMPENSATING" // undo in progress
-	StepCompensated  StepState = "COMPENSATING"
-	StepStuck        StepState = "STUCK" // undo kept failing
+	StepCompensated  StepState = "COMPENSATED"  // undo confirmed
+	StepStuck        StepState = "STUCK"        // undo kept failing
 )
 
 // Phase says which half of a step an idempotency key belongs to.
@@ -49,8 +49,10 @@ const (
 var ErrInvalidTransition = errors.New("invalid state transition")
 
 var txnTransitions = map[State][]State{
-	StatePending: {StateRunning},
-	StateRunning: {StateCompleted, StateCompensating},
+	StatePending:      {StateRunning},
+	StateRunning:      {StateCompleted, StateCompensating},
+	StateCompensating: {StateCompensated, StateStuck},
+	// COMPLETED, COMPENSATED, and STUCK are terminal.
 }
 
 var stepTransitions = map[StepState][]StepState{
@@ -100,7 +102,7 @@ func IdempotencyKey(txnID, step string, phase Phase) string {
 	return fmt.Sprintf("%s/%s/%s", txnID, step, phase)
 }
 
-// Validate checks a trasnaction before it is accepted
+// Validate checks a transaction before it is accepted
 func (t *Transaction) Validate() error {
 	if t.ID == "" || strings.Contains(t.ID, "/") {
 		return errors.New("transaction id must be non-empty and must not contain '/'")
@@ -111,7 +113,7 @@ func (t *Transaction) Validate() error {
 	seen := make(map[string]bool, len(t.Steps))
 	for i, s := range t.Steps {
 		if s.Name == "" || strings.Contains(s.Name, "/") {
-			return fmt.Errorf("step %d: name must be non-empty and not must contain '/'", i)
+			return fmt.Errorf("step %d: name must be non-empty and must not contain '/'", i)
 		}
 		if seen[s.Name] {
 			return fmt.Errorf("step %d: duplicate step name %q", i, s.Name)
