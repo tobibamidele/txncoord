@@ -8,7 +8,7 @@ The rule everything else is built on:
 
 > A timeout is evidence of silence, not evidence of absence.
 
-> **Status:** early development. The durable event log, transaction model, lease manager, idempotency table, failure detector, and the participant HTTP boundary are implemented and tested. The saga driver and replicated log are the next milestones.
+> **Status:** early development. The durable event log, transaction model, lease manager, idempotency table, failure detector, participant HTTP boundary, and saga driver are implemented and tested. The coordinator binaries and replicated log are the next milestones.
 
 ---
 
@@ -126,6 +126,14 @@ The client maps every outcome to one of three cases:
 | `409` | Fenced off; definitely did not run, but the caller lost the lease and must stop driving |
 | `5xx`, timeout, transport error | **Unknown** — may have applied; treat as `UNCERTAIN` |
 
+### Driver ownership and recovery
+
+Two coordinators must never drive the same transaction. Before touching a step, a driver acquires an internal lease on the transaction itself, so a second driver gets `ErrBusy` instead of racing. Step leases are acquired on top of that and held until the transaction is terminal, which keeps a resource fenced for its later compensation.
+
+When an outcome cannot be determined, the driver tries inquiry first, then a same-key retry, up to a bounded number of attempts. If it still cannot tell, it aborts rather than guesses: compensation either undoes a real effect or tombstones a key that never ran. A compensation that is refused or keeps timing out ends in `STUCK`; that is a page for a human, not a silent give-up.
+
+Recovery is not a separate algorithm. `Recover` replays the log and runs the normal loop: every `IN_FLIGHT` step is first recorded as `UNCERTAIN`, then resolved by inquiry or a same-key retry. A transaction whose driver lease is still held by a live coordinator is skipped.
+
 ### Why leases alone are not enough
 
 Suppose a coordinator holds a lease, stalls (GC pause, VM freeze), and wakes after the lease expired. A new holder has already taken over. Without fencing, the stale holder's write is accepted. With fencing, the participant remembers the highest token it has seen and rejects anything lower — the stale write cannot land.
@@ -141,7 +149,7 @@ Suppose a coordinator holds a lease, stalls (GC pause, VM freeze), and wakes aft
 | `internal/detector` | Silence-based failure detector plus active prober | Implemented |
 | `internal/idempotency` | Participant-side dedup, stored answers, compensation records, tombstones | Implemented |
 | `internal/participant` | HTTP client and server that wrap `Fence` and `idempotency.Table` | Implemented |
-| `internal/saga` | Forward execution, compensation, and crash recovery drivers | Planned |
+| `internal/saga` | Forward execution, compensation, and crash recovery drivers | Implemented |
 | `internal/raft` | Replicated decision log: elections, replication, transport | Planned |
 | `cmd/coordinator` | Coordinator node binary | Planned |
 | `cmd/participant` | Demo participant binary | Planned |
@@ -218,10 +226,9 @@ go test -race ./...
 
 ## Roadmap
 
-1. `saga.Coordinator`: forward execution, compensation, recovery of uncertain steps.
-2. Coordinator and participant binaries, with an end-to-end demo.
-3. Raft-replicated decision log so coordinator replicas agree on the same history.
-4. Chaos/E2E suite and benchmarks.
+1. Coordinator and participant binaries, with an end-to-end demo.
+2. Raft-replicated decision log so coordinator replicas agree on the same history.
+3. Chaos/E2E suite and benchmarks.
 
 ## References
 
